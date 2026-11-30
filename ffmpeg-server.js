@@ -2,10 +2,12 @@
 
 const express = require('express');
 const cors = require('cors');
-const { spawn } = require('child_process');
+const { spawn, execFile } = require('child_process');
+const { createInterface } = require('node:readline');
 const crypto = require('crypto');
 const fs = require('fs');
 const fsp = fs.promises;
+const os = require('os');
 const path = require('path');
 
 // ---------------------------------------------------------------------------
@@ -39,6 +41,67 @@ const MEDIA_ROOT_REAL = (() => {
     }
 })();
 
+function isMountPoint(target) {
+    try {
+        const parent = path.dirname(target);
+        return parent !== target && fs.statSync(target).dev !== fs.statSync(parent).dev;
+    } catch (_) {
+        return false;
+    }
+}
+
+const MEDIA_ROOT_IS_MOUNT = isMountPoint(MEDIA_ROOT);
+
+// SMB is optional: when SMB_MANAGED=1 the server keeps listening even while the
+// share is offline, and mounts only when a media request arrives.
+const SMB_MANAGED = envStr('SMB_MANAGED', '0') === '1';
+const SMB_HOST = envStr('SMB_HOST', '');
+const SMB_SHARE = envStr('SMB_SHARE', 'drvs');
+const SMB_USER = envStr('SMB_USER', '');
+const SMB_PASS = envStr('SMB_PASS', '');
+const SMB_MOUNT_BIN = envStr('SMB_MOUNT_BIN', '/sbin/mount_smbfs');
+const SMB_UMOUNT_BIN = envStr('SMB_UMOUNT_BIN', '/sbin/umount');
+const SMB_MOUNT_TIMEOUT_MS = envInt('SMB_MOUNT_TIMEOUT_MS', 15000, {
+    min: 1000,
+    max: 120000
+});
+const SMB_RETRY_COOLDOWN_MS = envInt('SMB_RETRY_COOLDOWN_MS', 10000, {
+    min: 0,
+    max: 600000
+});
+const SMB_FORCE_UMOUNT = envStr('SMB_FORCE_UMOUNT', '1') !== '0';
+const SMB_URL = SMB_MANAGED
+    ? `//${SMB_USER}:${SMB_PASS}@${SMB_HOST}/${SMB_SHARE}`
+    : '';
+
+if (SMB_MANAGED && (!SMB_HOST || !SMB_USER || !SMB_PASS)) {
+    console.error(
+        '[config] SMB_MANAGED=1 requires SMB_HOST, SMB_USER, and SMB_PASS'
+    );
+    process.exit(1);
+}
+
+const EXIT_ON_NOT_FOUND_MODE = (() => {
+    const raw = envStr('EXIT_ON_NOT_FOUND', 'auto').toLowerCase();
+    if (raw === '1' || raw === 'true' || raw === 'yes') return 'always';
+    if (raw === '0' || raw === 'false' || raw === 'no') return 'never';
+    return 'auto';
+})();
+const NOT_FOUND_EXIT_COOLDOWN_MS = envInt('NOT_FOUND_EXIT_COOLDOWN_MS', 30000, {
+    min: 0,
+    max: 3600000
+});
+// Legacy mode: only used when SMB is not managed by the server. With managed
+// SMB the process must stay alive so later requests can trigger a remount.
+const EXIT_ON_NOT_FOUND_ENABLED =
+    !SMB_MANAGED &&
+    (EXIT_ON_NOT_FOUND_MODE === 'always' ||
+        (EXIT_ON_NOT_FOUND_MODE === 'auto' && MEDIA_ROOT_IS_MOUNT));
+const NOT_FOUND_EXIT_MARKER = path.join(
+    os.tmpdir(),
+    `ffmpeg-thumbnail-server-${PORT}-not-found-exit`
+);
+
 const MAX_CONCURRENT = envInt('MAX_CONCURRENT', 6, { min: 1, max: 64 });
 const MAX_QUEUE = envInt('MAX_QUEUE', 64, { min: 0, max: 10000 });
 const REQUEST_BUDGET_MS = envInt('REQUEST_BUDGET_MS', 24000, { min: 1000, max: 120000 });
@@ -46,6 +109,13 @@ const QUEUE_WAIT_TIMEOUT_MS = envInt('QUEUE_WAIT_TIMEOUT_MS', 20000, { min: 1000
 const FFMPEG_TIMEOUT_MS = envInt('FFMPEG_TIMEOUT_MS', 20000, { min: 1000, max: 120000 });
 const FFMPEG_KILL_GRACE_MS = envInt('FFMPEG_KILL_GRACE_MS', 1500, { min: 100, max: 10000 });
 const MAX_OUTPUT_BYTES = envInt('MAX_OUTPUT_BYTES', 20 * 1024 * 1024, { min: 64 * 1024 });
+const IMAGE_PREVIEW_CONCURRENT = envInt('IMAGE_PREVIEW_CONCURRENT', 2, { min: 2, max: 4 });
+const IMAGE_PREVIEW_QUEUE = 16;
+const IMAGE_PREVIEW_TIMEOUT_MS = 18000;
+const IMAGE_PREVIEW_MAX_PIXELS = 64 * 1024 * 1024;
+const IMAGE_PREVIEW_MAX_INPUT_BYTES = 64 * 1024 * 1024;
+const IMAGE_PREVIEW_MAX_OUTPUT_BYTES = 2 * 1024 * 1024;
+const IMAGE_PREVIEW_INPUTS = { '.jpg': 'mjpeg', '.jpeg': 'mjpeg', '.png': 'png', '.webp': 'webp' };
 const DEFAULT_SEEK_SECONDS = (() => {
     const value = Number(envStr('DEFAULT_SEEK_SECONDS', '30'));
     return Number.isFinite(value) && value >= 0 ? value : 30;
@@ -107,6 +177,291 @@ const stats = {
 };
 
 // ---------------------------------------------------------------------------
+// SMB mount management (request-triggered, no background retry loop)
+// ---------------------------------------------------------------------------
+
+const smbStats = {
+    mountAttempts: 0,
+    mountSuccesses: 0,
+    mountFailures: 0,
+    remounts: 0,
+    unmountFailures: 0,
+    lastAttemptAt: 0,
+    lastSuccessAt: 0,
+    lastFailureAt: 0,
+    lastError: null
+};
+
+let mountOperation = null;
+
+function redactSecrets(value) {
+    let text = String(value == null ? '' : value);
+    if (SMB_PASS) text = text.split(SMB_PASS).join('***');
+    // Redact any remaining URL-style credentials.
+    text = text.replace(/\/\/[^\s/@:]+:[^\s/@]*@/g, '//***:***@');
+    return text;
+}
+
+function mediaIsMounted() {
+    return isMountPoint(MEDIA_ROOT);
+}
+
+function runCommand(command, args, timeoutMs) {
+    return new Promise((resolve) => {
+        execFile(
+            command,
+            args,
+            {
+                timeout: timeoutMs,
+                killSignal: 'SIGKILL',
+                maxBuffer: 64 * 1024
+            },
+            (error, stdout, stderr) => {
+                resolve({
+                    ok: !error,
+                    error,
+                    stdout: String(stdout || ''),
+                    stderr: String(stderr || '')
+                });
+            }
+        );
+    });
+}
+
+function commandErrorText(result) {
+    const stderr = String(result.stderr || '').trim();
+    if (stderr) return redactSecrets(stderr).replace(/\s+/g, ' ').slice(0, 500);
+    if (result.error && result.error.killed) {
+        return `command timed out after ${SMB_MOUNT_TIMEOUT_MS}ms`;
+    }
+    const message =
+        (result.error && result.error.message) || 'command failed';
+    return redactSecrets(message).replace(/\s+/g, ' ').slice(0, 500);
+}
+
+function mountCooldownRemaining() {
+    if (SMB_RETRY_COOLDOWN_MS <= 0 || smbStats.lastFailureAt === 0) return 0;
+    const elapsed = Date.now() - smbStats.lastFailureAt;
+    return Math.max(0, SMB_RETRY_COOLDOWN_MS - elapsed);
+}
+
+function trackMountOperation(fn) {
+    const operation = Promise.resolve().then(fn);
+    mountOperation = operation;
+    operation.then(
+        () => {
+            if (mountOperation === operation) mountOperation = null;
+        },
+        () => {
+            if (mountOperation === operation) mountOperation = null;
+        }
+    );
+    return operation;
+}
+
+async function mountMediaNow() {
+    const startedAt = Date.now();
+    smbStats.mountAttempts++;
+    smbStats.lastAttemptAt = startedAt;
+
+    try {
+        fs.mkdirSync(MEDIA_ROOT, { recursive: true });
+    } catch (error) {
+        smbStats.mountFailures++;
+        smbStats.lastFailureAt = Date.now();
+        smbStats.lastError = redactSecrets(error.message).slice(0, 500);
+        console.log(
+            `SMB_MOUNT_ERR point="${MEDIA_ROOT}" error="${smbStats.lastError}"`
+        );
+        throw new HttpError(503, 'SMB media share is unavailable', 'smb_unavailable');
+    }
+
+    console.log(`SMB_MOUNT_START point="${MEDIA_ROOT}"`);
+    const result = await runCommand(
+        SMB_MOUNT_BIN,
+        ['-N', SMB_URL, MEDIA_ROOT],
+        SMB_MOUNT_TIMEOUT_MS
+    );
+
+    if (!result.ok || !mediaIsMounted()) {
+        const reason = !result.ok
+            ? commandErrorText(result)
+            : 'mount command succeeded but the mount point is not a filesystem mount';
+        smbStats.mountFailures++;
+        smbStats.lastFailureAt = Date.now();
+        smbStats.lastError = reason;
+        console.log(`SMB_MOUNT_ERR point="${MEDIA_ROOT}" error="${reason}"`);
+        throw new HttpError(503, 'SMB media share is unavailable', 'smb_unavailable');
+    }
+
+    smbStats.mountSuccesses++;
+    smbStats.lastSuccessAt = Date.now();
+    smbStats.lastFailureAt = 0;
+    smbStats.lastError = null;
+    console.log(
+        `SMB_MOUNT_OK point="${MEDIA_ROOT}" duration=${Date.now() - startedAt}ms`
+    );
+}
+
+async function unmountMediaNow() {
+    if (!mediaIsMounted()) return true;
+
+    console.log(`SMB_UMOUNT_START point="${MEDIA_ROOT}"`);
+    let result = await runCommand(
+        SMB_UMOUNT_BIN,
+        [MEDIA_ROOT],
+        SMB_MOUNT_TIMEOUT_MS
+    );
+
+    if (!result.ok && SMB_FORCE_UMOUNT) {
+        console.log(
+            `SMB_UMOUNT_RETRY point="${MEDIA_ROOT}" force=true ` +
+            `error="${commandErrorText(result)}"`
+        );
+        result = await runCommand(
+            SMB_UMOUNT_BIN,
+            ['-f', MEDIA_ROOT],
+            SMB_MOUNT_TIMEOUT_MS
+        );
+    }
+
+    if (!result.ok || mediaIsMounted()) {
+        const reason = !result.ok
+            ? commandErrorText(result)
+            : 'mount point is still mounted after umount';
+        smbStats.lastError = reason;
+        console.log(`SMB_UMOUNT_ERR point="${MEDIA_ROOT}" error="${reason}"`);
+        return false;
+    }
+
+    console.log(`SMB_UMOUNT_OK point="${MEDIA_ROOT}"`);
+    return true;
+}
+
+function ensureMediaMounted() {
+    if (!SMB_MANAGED) return Promise.resolve();
+    if (mediaIsMounted()) return Promise.resolve();
+
+    if (mountOperation) {
+        return mountOperation.then(() => {
+            if (!mediaIsMounted()) {
+                throw new HttpError(
+                    503,
+                    'SMB media share is unavailable',
+                    'smb_unavailable'
+                );
+            }
+        });
+    }
+
+    const remaining = mountCooldownRemaining();
+    if (remaining > 0) {
+        return Promise.reject(
+            new HttpError(
+                503,
+                `SMB media share is unavailable; retrying in ${Math.ceil(remaining / 1000)}s`,
+                'smb_cooldown'
+            )
+        );
+    }
+
+    return trackMountOperation(mountMediaNow);
+}
+
+async function remountMedia(reason) {
+    if (!SMB_MANAGED) return false;
+
+    if (mountOperation) {
+        try {
+            await mountOperation;
+        } catch (_) {
+            return false;
+        }
+        return mediaIsMounted();
+    }
+
+    const now = Date.now();
+    if (
+        smbStats.lastSuccessAt > 0 &&
+        now - smbStats.lastSuccessAt < SMB_RETRY_COOLDOWN_MS
+    ) {
+        console.log(
+            `SMB_REMOUNT_SKIP reason=${reason} ` +
+            `sinceMount=${now - smbStats.lastSuccessAt}ms ` +
+            `cooldown=${SMB_RETRY_COOLDOWN_MS}ms`
+        );
+        return false;
+    }
+
+    const remaining = mountCooldownRemaining();
+    if (remaining > 0) {
+        console.log(
+            `SMB_REMOUNT_SKIP reason=${reason} ` +
+            `failureCooldown=${Math.ceil(remaining / 1000)}s`
+        );
+        return false;
+    }
+
+    smbStats.remounts++;
+    console.log(`SMB_REMOUNT_START reason=${reason}`);
+
+    const operation = trackMountOperation(async () => {
+        const unmounted = await unmountMediaNow();
+        if (!unmounted) {
+            smbStats.unmountFailures++;
+            return false;
+        }
+        await mountMediaNow();
+        return true;
+    });
+
+    try {
+        const ok = await operation;
+        console.log(
+            ok
+                ? `SMB_REMOUNT_OK reason=${reason}`
+                : `SMB_REMOUNT_FAILED reason=${reason}`
+        );
+        return ok;
+    } catch (error) {
+        console.log(
+            `SMB_REMOUNT_ERR reason=${reason} error="${redactSecrets(error.message)}"`
+        );
+        return false;
+    }
+}
+
+function isSmbRelatedFailure(outcome) {
+    if (!SMB_MANAGED || !outcome || outcome.ok || outcome.cancelled) return false;
+    if (outcome.code === 'ffmpeg_timeout') return false;
+
+    const text = `${outcome.error || ''}\n${outcome.stderrTail || ''}`;
+    return /no such file|not found|input\/output error|stale file handle|i\/o error|connection reset|broken pipe|operation timed out/i.test(
+        text
+    );
+}
+
+function smbSnapshot() {
+    return {
+        managed: SMB_MANAGED,
+        mountPoint: MEDIA_ROOT,
+        mounted: SMB_MANAGED ? mediaIsMounted() : MEDIA_ROOT_IS_MOUNT,
+        operationInProgress: Boolean(mountOperation),
+        retryCooldownMs: SMB_RETRY_COOLDOWN_MS,
+        mountTimeoutMs: SMB_MOUNT_TIMEOUT_MS,
+        attempts: smbStats.mountAttempts,
+        successes: smbStats.mountSuccesses,
+        failures: smbStats.mountFailures,
+        remounts: smbStats.remounts,
+        unmountFailures: smbStats.unmountFailures,
+        lastAttemptAt: smbStats.lastAttemptAt,
+        lastSuccessAt: smbStats.lastSuccessAt,
+        lastFailureAt: smbStats.lastFailureAt,
+        lastError: smbStats.lastError
+    };
+}
+
+// ---------------------------------------------------------------------------
 // Cache (in-memory LRU, keyed by real path + mtime + size + seek + options)
 // ---------------------------------------------------------------------------
 
@@ -129,7 +484,7 @@ function cacheGet(key) {
     return entry;
 }
 
-function cacheSet(key, dataUri) {
+function cacheSet(key, dataUri, keyframeTime) {
     if (CACHE_MAX_ENTRIES <= 0 || CACHE_MAX_BYTES <= 0) return;
     const bytes = Buffer.byteLength(dataUri);
     if (bytes > CACHE_MAX_BYTES) return;
@@ -151,13 +506,30 @@ function cacheSet(key, dataUri) {
         cacheBytes -= evicted.bytes;
     }
 
-    cache.set(key, { dataUri, bytes, lastAccess: Date.now() });
+    cache.set(key, { dataUri, keyframeTime, bytes, lastAccess: Date.now() });
     cacheBytes += bytes;
 }
 
 // ---------------------------------------------------------------------------
 // Path handling
 // ---------------------------------------------------------------------------
+
+function canExitOnNotFound() {
+    if (!EXIT_ON_NOT_FOUND_ENABLED) return false;
+    if (NOT_FOUND_EXIT_COOLDOWN_MS <= 0) return true;
+    try {
+        const marker = fs.statSync(NOT_FOUND_EXIT_MARKER);
+        return Date.now() - marker.mtimeMs >= NOT_FOUND_EXIT_COOLDOWN_MS;
+    } catch (_) {
+        return true;
+    }
+}
+
+function recordNotFoundExit() {
+    try {
+        fs.writeFileSync(NOT_FOUND_EXIT_MARKER, String(Date.now()));
+    } catch (_) {}
+}
 
 function isInside(root, target) {
     const relative = path.relative(root, target);
@@ -182,10 +554,10 @@ function pathCandidates(raw) {
     return candidates.filter((candidate) => !candidate.includes('\0'));
 }
 
-async function resolveMediaPath(raw) {
+async function resolveMediaPath(raw, { imagePreview = false } = {}) {
     let sawForbidden = false;
 
-    for (const candidate of pathCandidates(raw)) {
+    for (const candidate of imagePreview ? [raw] : pathCandidates(raw)) {
         const absolute = path.isAbsolute(candidate)
             ? path.normalize(candidate)
             : path.resolve(BASE_DIR, candidate);
@@ -211,6 +583,7 @@ async function resolveMediaPath(raw) {
         try {
             realPath = await fsp.realpath(absolute);
         } catch (_) {
+            if (imagePreview) continue;
             // Fall back to the lexically resolved path.
         }
 
@@ -233,10 +606,10 @@ async function resolveMediaPath(raw) {
     if (sawForbidden) {
         throw new HttpError(403, 'Path is outside the allowed media root', 'forbidden_path');
     }
-    throw new HttpError(404, 'Video not found', 'not_found');
+    throw new HttpError(404, imagePreview ? 'Image not found' : 'Video not found', 'not_found');
 }
 
-function buildCacheKey(pathInfo, seekKey) {
+function buildCacheKey(pathInfo, seekKey, keyframe) {
     const hash = crypto.createHash('sha256');
     hash.update(pathInfo.fsPath);
     hash.update('\0');
@@ -251,6 +624,7 @@ function buildCacheKey(pathInfo, seekKey) {
     hash.update(String(JPEG_QUALITY));
     hash.update('\0');
     hash.update(USE_HWACCEL ? HWACCEL : 'none');
+    if (keyframe) hash.update('\0keyframe');
     return hash.digest('hex');
 }
 
@@ -393,17 +767,19 @@ function startJob(job) {
         `active=${activeCount} queued=${waitQueue.length}`
     );
 
-    runFfmpeg(job)
+    (job.meta.keyframe ? runKeyframeDecode(job) : runFfmpeg(job))
         .then((outcome) => {
             if (job.state === 'cancelled') return;
 
             if (outcome.ok) {
                 const result = { success: true, base64: outcome.base64 };
-                cacheSet(job.key, result.base64);
+                if (job.meta.keyframe) result.keyframeTime = outcome.keyframeTime;
+                cacheSet(job.key, result.base64, result.keyframeTime);
                 job.settle(result);
                 stats.completed++;
                 console.log(
                     `DECODE_OK path="${job.meta.logPath}" seek=${job.meta.seekKey}s ` +
+                    (job.meta.keyframe ? `keyframe=${result.keyframeTime}s ` : '') +
                     `decode=${Date.now() - job.startedAt}ms bytes=${outcome.bytes} ` +
                     `active=${activeCount} queued=${waitQueue.length}`
                 );
@@ -418,10 +794,16 @@ function startJob(job) {
                     `status=${status} error="${outcome.error}" ` +
                     (outcome.stderrTail ? `stderr="${outcome.stderrTail.replace(/\s+/g, ' ').slice(0, 500)}"` : '')
                 );
+                if (isSmbRelatedFailure(outcome)) {
+                    // Do not fail the current request twice; just reconnect so a
+                    // later request can succeed. No periodic retry is started.
+                    remountMedia('decode-error').catch(() => {});
+                }
             }
         })
         .catch((error) => {
             if (job.state === 'cancelled') return;
+            if (error.code === 'ffmpeg_timeout') stats.ffmpegTimeouts++;
             stats.errors++;
             job.fail(
                 error instanceof HttpError
@@ -442,7 +824,7 @@ function startJob(job) {
 // FFmpeg
 // ---------------------------------------------------------------------------
 
-function buildFfmpegArgs(meta) {
+function buildFfmpegArgs(meta, keyframe) {
     const args = ['-hide_banner', '-loglevel', 'error', '-nostdin'];
 
     if (USE_HWACCEL && HWACCEL) args.push('-hwaccel', HWACCEL);
@@ -450,12 +832,26 @@ function buildFfmpegArgs(meta) {
     // Input seeking keeps the current fast behavior. Modern FFmpeg decodes
     // forward from the previous keyframe and discards frames up to the exact
     // requested timestamp, so bookmark times are not rounded by this server.
-    args.push('-ss', meta.seekKey);
+    if (!keyframe) {
+        args.push('-ss', meta.seekKey);
+    } else {
+        args.push('-protocol_whitelist', 'file', '-copyts');
+        if (!keyframe.keepReferenceFrames) args.push('-skip_frame', 'nokey');
+        if (!keyframe.fromStart) {
+            args.push('-seek_timestamp', '1', '-noaccurate_seek', '-ss', String((keyframe.us + 1) / 1e6));
+        }
+    }
     args.push('-i', meta.fsPath);
+    if (keyframe) args.push('-map', '0:V:0', '-fps_mode', 'passthrough');
     args.push('-an');
     args.push('-frames:v', '1');
     args.push('-q:v', String(JPEG_QUALITY));
-    args.push('-vf', SCALE_FILTER);
+    // Some HEVC decoders emit a later PTS before the selected keyframe.
+    // Match that PTS without ending the filter early, and convert to JPEG range.
+    const filter = keyframe
+        ? `select=eq(pts\\,${keyframe.pts}),${SCALE_FILTER},format=yuvj420p`
+        : SCALE_FILTER;
+    args.push('-vf', filter);
     if (FFMPEG_THREADS > 0) args.push('-threads', String(FFMPEG_THREADS));
     args.push('-f', 'image2pipe');
     args.push('-');
@@ -463,9 +859,9 @@ function buildFfmpegArgs(meta) {
     return args;
 }
 
-function runFfmpeg(job) {
+function runFfmpeg(job, keyframe, timeoutMs = FFMPEG_TIMEOUT_MS) {
     return new Promise((resolve) => {
-        const args = buildFfmpegArgs(job.meta);
+        const args = buildFfmpegArgs(job.meta, keyframe);
 
         let child;
         try {
@@ -498,7 +894,7 @@ function runFfmpeg(job) {
             if (finished) return;
             timedOut = true;
             job.killProcess();
-        }, FFMPEG_TIMEOUT_MS);
+        }, timeoutMs);
         if (timeout.unref) timeout.unref();
 
         child.stdout.on('data', (data) => {
@@ -541,7 +937,7 @@ function runFfmpeg(job) {
                 resolve({
                     ok: false,
                     status: 504,
-                    error: `FFmpeg timed out after ${FFMPEG_TIMEOUT_MS}ms`,
+                    error: `FFmpeg timed out after ${timeoutMs}ms`,
                     code: 'ffmpeg_timeout',
                     stderrTail
                 });
@@ -588,6 +984,117 @@ function runFfmpeg(job) {
             });
         });
     });
+}
+
+function probeKeyframes(job, args, deadline, onLine) {
+    return new Promise((resolve, reject) => {
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) {
+            reject(new HttpError(504, 'Keyframe extraction timed out', 'ffmpeg_timeout'));
+            return;
+        }
+        const child = spawn('ffprobe', [
+            '-v', 'error', '-protocol_whitelist', 'file', ...args,
+            '-of', 'compact=p=0:nk=0', job.meta.fsPath
+        ], { stdio: ['ignore', 'pipe', 'ignore'], detached: process.platform !== 'win32' });
+        job.child = child;
+        const lines = createInterface({ input: child.stdout });
+        let stopped = false;
+        let timedOut = false;
+        let spawnError;
+        const timer = setTimeout(() => {
+            timedOut = true;
+            job.killProcess();
+        }, remaining);
+        timer.unref();
+        lines.on('line', (line) => {
+            if (job.state === 'running' && !stopped && !timedOut && onLine(line)) {
+                stopped = true;
+                job.killProcess();
+            }
+        });
+        child.on('error', (error) => { spawnError = error; });
+        child.on('close', (code) => {
+            clearTimeout(timer);
+            lines.close();
+            job.clearKillTimer();
+            job.child = null;
+            job.killRequested = false;
+            if (job.state === 'cancelled') return resolve(false);
+            if (timedOut) return reject(new HttpError(504, 'Keyframe extraction timed out', 'ffmpeg_timeout'));
+            if (spawnError) return reject(new HttpError(500, 'Could not run ffprobe'));
+            resolve(stopped || code === 0);
+        });
+    });
+}
+
+async function runKeyframeDecode(job) {
+    const deadline = Date.now() + FFMPEG_TIMEOUT_MS;
+    let originUs = 0;
+    let codec;
+    const readable = await probeKeyframes(job, [
+        '-select_streams', 'V:0', '-show_entries', 'format=start_time:stream=codec_name'
+    ], deadline, (line) => {
+        const match = /^start_time=(-?\d+(?:\.\d+)?)$/.exec(line);
+        if (match) originUs = Math.round(Number(match[1]) * 1e6);
+        if (line.startsWith('codec_name=')) codec = line.slice('codec_name='.length);
+    });
+    if (job.state === 'cancelled') return { ok: false, cancelled: true };
+    if (!readable) return { ok: false, status: 422, error: 'Could not read video timestamps' };
+
+    const targetUs = originUs + Math.round(Number(job.meta.seekKey) * 1e6);
+    let previous;
+    let next;
+    const scan = (seekArgs) => probeKeyframes(job, [
+        '-select_streams', 'V:0', ...seekArgs, '-show_entries', 'packet=pts,pts_time,flags'
+    ], deadline, (line) => {
+        const fields = Object.fromEntries(line.split('|').map((field) => field.split('=')));
+        if (!fields.flags?.includes('K') || fields.flags.includes('D')) return false;
+        const pts = Number(fields.pts);
+        const us = Math.round(Number(fields.pts_time) * 1e6);
+        if (!Number.isSafeInteger(pts) || !Number.isSafeInteger(us) || us < originUs) return false;
+        if (us <= targetUs && (!previous || us > previous.us)) previous = { pts, us };
+        if (us >= targetUs) {
+            next = { pts, us };
+            return true;
+        }
+        return false;
+    });
+
+    const seekRead = await scan(targetUs === originUs ? [] : ['-read_intervals', `${targetUs / 1e6}%`]);
+    if (job.state === 'cancelled') return { ok: false, cancelled: true };
+    // Some demuxers cannot seek to the preceding keyframe. Read from the
+    // beginning in that case, within the same deadline.
+    if (!previous && targetUs > originUs) {
+        next = undefined;
+        if (!(await scan([]))) next = previous = undefined;
+    } else if (!seekRead) {
+        next = previous = undefined;
+    }
+    if (job.state === 'cancelled') return { ok: false, cancelled: true };
+
+    // Use the earlier frame on a tie.
+    const frame = previous && (!next || targetUs - previous.us <= next.us - targetUs) ? previous : next;
+    if (!frame) return { ok: false, status: 422, error: 'No usable keyframe found', code: 'no_frame' };
+    let remaining = deadline - Date.now();
+    if (remaining <= 0) return { ok: false, status: 504, error: 'Keyframe extraction timed out', code: 'ffmpeg_timeout' };
+    frame.fromStart = frame.us === originUs;
+    // HEVC key packets can need reference frames before the decoder emits the PTS.
+    frame.keepReferenceFrames = codec === 'hevc';
+    let outcome = await runFfmpeg(job, frame, remaining);
+    remaining = deadline - Date.now();
+    if (outcome.code === 'no_frame' && !frame.keepReferenceFrames && job.state === 'running' && remaining > 0) {
+        // A key packet may need reference frames to yield the selected PTS.
+        outcome = await runFfmpeg(job, { ...frame, keepReferenceFrames: true }, remaining);
+        remaining = deadline - Date.now();
+    }
+    if (outcome.code === 'no_frame' && !frame.fromStart && job.state === 'running' && remaining > 0) {
+        // For a demuxer with an imprecise seek index, require the same PTS
+        // while reading from the start rather than returning a different frame.
+        outcome = await runFfmpeg(job, { ...frame, fromStart: true, keepReferenceFrames: true }, remaining);
+    }
+    if (outcome.ok) outcome.keyframeTime = (frame.us - originUs) / 1e6;
+    return outcome;
 }
 
 // ---------------------------------------------------------------------------
@@ -640,7 +1147,10 @@ function makeSubscriber(signal, job) {
 // Routes
 // ---------------------------------------------------------------------------
 
-app.post('/decode', async (req, res) => {
+app.post('/decode', (req, res) => handleDecode(req, res, false));
+app.post('/decode-keyframe', (req, res) => handleDecode(req, res, true));
+
+async function handleDecode(req, res, keyframe) {
     stats.requests++;
     const requestId = crypto.randomUUID
         ? crypto.randomUUID()
@@ -657,34 +1167,98 @@ app.post('/decode', async (req, res) => {
     }
 
     if (seekTime === undefined || seekTime === null) {
+        if (keyframe) return res.status(400).json({ error: 'Missing seekTime' });
         seekTime = DEFAULT_SEEK_SECONDS;
     }
+    if (keyframe && typeof seekTime !== 'number') {
+        return res.status(400).json({ error: 'Invalid seekTime' });
+    }
     seekTime = Number(seekTime);
-    if (!Number.isFinite(seekTime) || seekTime < 0) {
+    if (!Number.isFinite(seekTime) || seekTime < 0 ||
+        (keyframe && !Number.isSafeInteger(Math.round(seekTime * 1e6)))) {
         return res.status(400).json({ error: 'Invalid seekTime' });
     }
 
     const seekKey = Object.is(seekTime, -0) ? '0' : String(seekTime);
 
-    let pathInfo;
+    let pathInfo = null;
+    let resolveError = null;
+
     try {
+        // Request-triggered mount: the HTTP server stays up while SMB is off.
+        await ensureMediaMounted();
         pathInfo = await resolveMediaPath(videoPath);
     } catch (error) {
+        resolveError = error;
+    }
+
+    // A missing file usually means the SMB share was rebooted or went stale.
+    // Reconnect once and retry the path lookup; no background timer is used.
+    if (
+        !pathInfo &&
+        SMB_MANAGED &&
+        resolveError instanceof HttpError &&
+        resolveError.status === 404
+    ) {
+        const remounted = await remountMedia('not-found');
+        if (remounted) {
+            try {
+                pathInfo = await resolveMediaPath(videoPath);
+                resolveError = null;
+            } catch (error) {
+                resolveError = error;
+            }
+        }
+    }
+
+    if (!pathInfo) {
+        const error =
+            resolveError || new HttpError(500, 'Failed to resolve video path');
         const status = error instanceof HttpError ? error.status : 500;
         const message = error.message || 'Failed to resolve video path';
         console.log(
             `REQ_ERR id=${requestId.slice(0, 8)} path="${videoPath.slice(0, 300)}" ` +
-            `status=${status} error="${message}"`
+            `status=${status} error="${redactSecrets(message)}"`
         );
-        return res.status(status).json({ success: false, error: message });
+
+        const notFound = status === 404;
+        const exitForMountRecovery =
+            notFound && EXIT_ON_NOT_FOUND_ENABLED && canExitOnNotFound();
+
+        if (notFound && EXIT_ON_NOT_FOUND_ENABLED && !exitForMountRecovery) {
+            console.log(
+                `NOT_FOUND_EXIT_SUPPRESSED id=${requestId.slice(0, 8)} ` +
+                `path="${videoPath.slice(0, 300)}" cooldown=${NOT_FOUND_EXIT_COOLDOWN_MS}ms`
+            );
+        }
+
+        if (exitForMountRecovery) {
+            recordNotFoundExit();
+            console.log(
+                `NOT_FOUND_EXIT id=${requestId.slice(0, 8)} ` +
+                `path="${videoPath.slice(0, 300)}" mediaRoot="${MEDIA_ROOT}" ` +
+                `mode=${EXIT_ON_NOT_FOUND_MODE} mount=${MEDIA_ROOT_IS_MOUNT}`
+            );
+        }
+
+        const response = res.status(status).json({ success: false, error: message });
+        if (exitForMountRecovery) {
+            const exit = () => shutdown('not-found', 1);
+            response.on('finish', exit);
+            response.on('close', exit);
+            setTimeout(exit, 250);
+        }
+        return response;
     }
 
-    const key = buildCacheKey(pathInfo, seekKey);
+    const key = buildCacheKey(pathInfo, seekKey, keyframe);
     const logPath = pathInfo.fsPath;
 
     const cached = cacheGet(key);
     if (cached) {
-        res.json({ success: true, base64: cached.dataUri });
+        const result = { success: true, base64: cached.dataUri };
+        if (keyframe) result.keyframeTime = cached.keyframeTime;
+        res.json(result);
         console.log(
             `CACHE_HIT id=${requestId.slice(0, 8)} path="${logPath}" seek=${seekKey}s ` +
             `saved=${Date.now() - startedAt}ms`
@@ -712,6 +1286,7 @@ app.post('/decode', async (req, res) => {
         job = new Job(key, {
             fsPath: pathInfo.fsPath,
             seekKey,
+            keyframe,
             logPath
         });
         inflightMap.set(key, job);
@@ -822,6 +1397,123 @@ app.post('/decode', async (req, res) => {
         res.off('finish', onFinish);
         res.off('close', onClose);
     }
+}
+
+const imagePreviewLimiter = import('p-limit').then(({ default: limit }) =>
+    limit(IMAGE_PREVIEW_CONCURRENT)
+);
+const imagePreviewRequests = new Set();
+
+function renderImagePreview(filePath, decoder, size, signal) {
+    const scale = `scale=w='max(1,round(iw*min(1,${size}/max(iw,ih))))':h='max(1,round(ih*min(1,${size}/max(iw,ih))))'`;
+    const args = [
+        '-nostdin', '-hide_banner', '-loglevel', 'error', '-xerror',
+        '-protocol_whitelist', 'file', '-f', 'image2', '-pattern_type', 'none',
+        '-c:v', decoder, '-threads', '1', '-max_pixels', String(IMAGE_PREVIEW_MAX_PIXELS),
+        '-i', filePath,
+        '-map', '0:v:0', '-map_metadata', '-1', '-frames:v', '1',
+        '-filter_threads', '1', '-vf', `${scale},setsar=1`,
+        '-c:v', 'mjpeg', '-threads', '1', '-q:v', '4', '-f', 'image2pipe', 'pipe:1'
+    ];
+
+    return new Promise((resolve, reject) => {
+        const child = execFile('ffmpeg', args, {
+            encoding: 'buffer',
+            maxBuffer: IMAGE_PREVIEW_MAX_OUTPUT_BYTES,
+            killSignal: 'SIGKILL'
+        }, (error, stdout, stderr) => {
+            signal.removeEventListener('abort', stop);
+            if (error) {
+                if (error.code === 'ENOENT' || error.code === 'EACCES' ||
+                    error.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') {
+                    return reject(new HttpError(500, 'Image conversion failed', 'image_conversion_failed'));
+                }
+                const details = stderr.toString();
+                if (/max_pixels|pixel count/i.test(details)) {
+                    return reject(new HttpError(422, 'Image exceeds pixel limit', 'image_too_large'));
+                }
+                if (/permission denied|operation not permitted/i.test(details)) {
+                    return reject(new HttpError(403, 'Image is not readable', 'forbidden_path'));
+                }
+                if (/no such file or directory/i.test(details)) {
+                    return reject(new HttpError(404, 'Image not found', 'not_found'));
+                }
+                if (/input\/output error|stale file handle|connection reset/i.test(details)) {
+                    return reject(new HttpError(503, 'Image storage is unavailable', 'image_storage_unavailable'));
+                }
+                return reject(new HttpError(415, 'Image could not be decoded', 'invalid_image'));
+            }
+            if (!stdout.length) {
+                return reject(new HttpError(415, 'Image could not be decoded', 'invalid_image'));
+            }
+            resolve(stdout);
+        });
+        const stop = () => child.kill('SIGKILL');
+        signal.addEventListener('abort', stop, { once: true });
+    });
+}
+
+app.get('/image-preview', async (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    const { path: mediaPath, size } = req.query;
+    if (typeof mediaPath !== 'string' || mediaPath.length > 4096 ||
+        !mediaPath.startsWith('drvs/') || /[\x00\\]/.test(mediaPath) ||
+        mediaPath.split('/').some((segment) => segment === '..' || segment === '.' || segment === '') ||
+        (size !== '320' && size !== '640')) {
+        return res.status(400).json({ success: false, error: 'Invalid path or size' });
+    }
+
+    const extension = path.extname(mediaPath).toLowerCase();
+    if (!Object.hasOwn(IMAGE_PREVIEW_INPUTS, extension)) {
+        return res.status(415).json({ success: false, error: 'Unsupported image format' });
+    }
+    const limit = await imagePreviewLimiter;
+    if (limit.activeCount + limit.pendingCount >= IMAGE_PREVIEW_CONCURRENT + IMAGE_PREVIEW_QUEUE) {
+        return res.set('Retry-After', '1').status(503).json({ success: false, error: 'Image preview queue full' });
+    }
+    if (res.destroyed) return;
+
+    const controller = new AbortController();
+    const cancel = () => controller.abort();
+    const close = () => {
+        cancel();
+        res.destroy();
+    };
+    imagePreviewRequests.add(close);
+    res.once('close', cancel);
+    const timer = setTimeout(() => {
+        cancel();
+        if (!res.destroyed) {
+            res.status(504).json({ success: false, error: 'Image preview timed out' });
+        }
+    }, IMAGE_PREVIEW_TIMEOUT_MS);
+
+    try {
+        const jpeg = await limit(async () => {
+            controller.signal.throwIfAborted();
+            await ensureMediaMounted();
+            controller.signal.throwIfAborted();
+            const file = await resolveMediaPath(mediaPath, { imagePreview: true });
+            controller.signal.throwIfAborted();
+            if (file.size > IMAGE_PREVIEW_MAX_INPUT_BYTES) {
+                throw new HttpError(422, 'Image exceeds file size limit', 'image_too_large');
+            }
+            return renderImagePreview(file.fsPath, IMAGE_PREVIEW_INPUTS[extension], size, controller.signal);
+        });
+        if (!controller.signal.aborted) {
+            res.type('jpeg').set('X-Content-Type-Options', 'nosniff').end(jpeg);
+        }
+    } catch (error) {
+        if (!controller.signal.aborted) {
+            const status = error instanceof HttpError ? error.status : 500;
+            const message = error instanceof HttpError ? error.message : 'Image preview failed';
+            res.status(status).json({ success: false, error: message });
+        }
+    } finally {
+        clearTimeout(timer);
+        res.removeListener('close', cancel);
+        imagePreviewRequests.delete(close);
+    }
 });
 
 app.get('/healthz', (req, res) => {
@@ -844,6 +1536,7 @@ app.get('/healthz', (req, res) => {
             queueWaitTimeoutMs: QUEUE_WAIT_TIMEOUT_MS,
             ffmpegTimeoutMs: FFMPEG_TIMEOUT_MS
         },
+        smb: smbSnapshot(),
         stats
     });
 });
@@ -882,25 +1575,30 @@ const server = app.listen(PORT, '0.0.0.0', () => {
         `FFmpeg Server running at http://0.0.0.0:${PORT} ` +
         `(mediaRoot=${MEDIA_ROOT} maxConcurrent=${MAX_CONCURRENT} maxQueue=${MAX_QUEUE} ` +
         `budget=${REQUEST_BUDGET_MS}ms queueWait=${QUEUE_WAIT_TIMEOUT_MS}ms ffmpegTimeout=${FFMPEG_TIMEOUT_MS}ms ` +
-        `hwaccel=${USE_HWACCEL ? HWACCEL : 'off'} width=${OUTPUT_WIDTH} q=${JPEG_QUALITY})`
+        `hwaccel=${USE_HWACCEL ? HWACCEL : 'off'} width=${OUTPUT_WIDTH} q=${JPEG_QUALITY} ` +
+        `smbManaged=${SMB_MANAGED ? 'on' : 'off'} smbMount=${mediaIsMounted() ? 'yes' : 'no'} ` +
+        `smbCooldown=${SMB_RETRY_COOLDOWN_MS}ms ` +
+        `notFoundExit=${EXIT_ON_NOT_FOUND_ENABLED ? 'on' : 'off'}(${EXIT_ON_NOT_FOUND_MODE}) ` +
+        `mediaRootMount=${MEDIA_ROOT_IS_MOUNT})`
     );
 });
 
 let shuttingDown = false;
 
-function shutdown(signal) {
+function shutdown(signal, exitCode = 0) {
     if (shuttingDown) return;
     shuttingDown = true;
-    console.log(`[shutdown] received ${signal}`);
+    console.log(`[shutdown] received ${signal} exitCode=${exitCode}`);
 
     for (const job of [...inflightMap.values()]) job.cancel('shutdown');
     for (const job of [...waitQueue]) job.cancel('shutdown');
+    for (const close of imagePreviewRequests) close();
 
     server.close(() => {
-        process.exit(0);
+        process.exit(exitCode);
     });
 
-    setTimeout(() => process.exit(0), FFMPEG_KILL_GRACE_MS + 500).unref();
+    setTimeout(() => process.exit(exitCode), FFMPEG_KILL_GRACE_MS + 500).unref();
 }
 
 process.on('SIGINT', () => shutdown('SIGINT'));
