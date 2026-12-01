@@ -134,6 +134,11 @@ const SCALE_FILTER = envStr(
 const CACHE_MAX_ENTRIES = envInt('CACHE_MAX_ENTRIES', 1024, { min: 0 });
 const CACHE_MAX_BYTES = envInt('CACHE_MAX_BYTES', 512 * 1024 * 1024, { min: 0 });
 const CACHE_TTL_MS = envInt('CACHE_TTL_MS', 15 * 60 * 1000, { min: 0 });
+const KEYFRAME_METADATA_MAX_ENTRIES = 1024;
+const KEYFRAME_METADATA_TTL_MS = 15 * 60 * 1000;
+const KEYFRAME_BATCH_MAX = 8;
+const KEYFRAME_BATCH_MAX_BYTES = 16 * 1024 * 1024;
+const KEYFRAME_SCAN_SPAN_US = 10 * 1e6;
 
 const STATS_INTERVAL_MS = envInt('STATS_INTERVAL_MS', 30000, { min: 0 });
 
@@ -772,14 +777,18 @@ function startJob(job) {
             if (job.state === 'cancelled') return;
 
             if (outcome.ok) {
-                const result = { success: true, base64: outcome.base64 };
-                if (job.meta.keyframe) result.keyframeTime = outcome.keyframeTime;
-                cacheSet(job.key, result.base64, result.keyframeTime);
+                const result = outcome.batch || { success: true, base64: outcome.base64 };
+                if (!outcome.batch) {
+                    if (job.meta.keyframe) result.keyframeTime = outcome.keyframeTime;
+                    cacheSet(job.key, result.base64, result.keyframeTime);
+                }
                 job.settle(result);
                 stats.completed++;
                 console.log(
                     `DECODE_OK path="${job.meta.logPath}" seek=${job.meta.seekKey}s ` +
-                    (job.meta.keyframe ? `keyframe=${result.keyframeTime}s ` : '') +
+                    (outcome.batch ? `batch=${result.results.length} frames=${result.frames.length} ` +
+                        `failed=${result.results.filter((item) => item.status).length} `
+                        : job.meta.keyframe ? `keyframe=${result.keyframeTime}s ` : '') +
                     `decode=${Date.now() - job.startedAt}ms bytes=${outcome.bytes} ` +
                     `active=${activeCount} queued=${waitQueue.length}`
                 );
@@ -1028,53 +1037,88 @@ function probeKeyframes(job, args, deadline, onLine) {
     });
 }
 
-async function runKeyframeDecode(job) {
-    const deadline = Date.now() + FFMPEG_TIMEOUT_MS;
-    let originUs = 0;
-    let codec;
-    const readable = await probeKeyframes(job, [
+const keyframeMetadataCache = new Map();
+const keyframeMetadataProbes = new Map();
+
+async function readKeyframeMetadata(job, deadline) {
+    const key = job.meta.mediaVersion;
+    const cached = keyframeMetadataCache.get(key);
+    if (cached && cached.expiresAt > Date.now()) {
+        keyframeMetadataCache.delete(key);
+        keyframeMetadataCache.set(key, cached);
+        return cached;
+    }
+    keyframeMetadataCache.delete(key);
+
+    const pending = keyframeMetadataProbes.get(key);
+    if (pending) {
+        // The owner can disconnect while other jobs still need the metadata.
+        const shared = await pending.catch(() => null);
+        if (shared || job.state === 'cancelled') return shared;
+        return readKeyframeMetadata(job, deadline);
+    }
+
+    const metadata = { originUs: 0, codec: undefined, expiresAt: 0 };
+    const probe = probeKeyframes(job, [
         '-select_streams', 'V:0', '-show_entries', 'format=start_time:stream=codec_name'
     ], deadline, (line) => {
         const match = /^start_time=(-?\d+(?:\.\d+)?)$/.exec(line);
-        if (match) originUs = Math.round(Number(match[1]) * 1e6);
-        if (line.startsWith('codec_name=')) codec = line.slice('codec_name='.length);
-    });
-    if (job.state === 'cancelled') return { ok: false, cancelled: true };
-    if (!readable) return { ok: false, status: 422, error: 'Could not read video timestamps' };
-
-    const targetUs = originUs + Math.round(Number(job.meta.seekKey) * 1e6);
-    let previous;
-    let next;
-    const scan = (seekArgs) => probeKeyframes(job, [
-        '-select_streams', 'V:0', ...seekArgs, '-show_entries', 'packet=pts,pts_time,flags'
-    ], deadline, (line) => {
-        const fields = Object.fromEntries(line.split('|').map((field) => field.split('=')));
-        if (!fields.flags?.includes('K') || fields.flags.includes('D')) return false;
-        const pts = Number(fields.pts);
-        const us = Math.round(Number(fields.pts_time) * 1e6);
-        if (!Number.isSafeInteger(pts) || !Number.isSafeInteger(us) || us < originUs) return false;
-        if (us <= targetUs && (!previous || us > previous.us)) previous = { pts, us };
-        if (us >= targetUs) {
-            next = { pts, us };
-            return true;
+        if (match) metadata.originUs = Math.round(Number(match[1]) * 1e6);
+        if (line.startsWith('codec_name=')) metadata.codec = line.slice('codec_name='.length);
+    }).then((readable) => {
+        if (!readable || job.state === 'cancelled') return null;
+        metadata.expiresAt = Date.now() + KEYFRAME_METADATA_TTL_MS;
+        keyframeMetadataCache.set(key, metadata);
+        if (keyframeMetadataCache.size > KEYFRAME_METADATA_MAX_ENTRIES) {
+            keyframeMetadataCache.delete(keyframeMetadataCache.keys().next().value);
         }
-        return false;
-    });
+        return metadata;
+    }).finally(() => keyframeMetadataProbes.delete(key));
+    keyframeMetadataProbes.set(key, probe);
+    return probe;
+}
 
-    const seekRead = await scan(targetUs === originUs ? [] : ['-read_intervals', `${targetUs / 1e6}%`]);
-    if (job.state === 'cancelled') return { ok: false, cancelled: true };
-    // Some demuxers cannot seek to the preceding keyframe. Read from the
-    // beginning in that case, within the same deadline.
-    if (!previous && targetUs > originUs) {
-        next = undefined;
-        if (!(await scan([]))) next = previous = undefined;
-    } else if (!seekRead) {
-        next = previous = undefined;
+async function selectKeyframes(job, targets, originUs, deadline) {
+    const first = targets[0];
+    async function scan(seekArgs, checkPreceding) {
+        const frames = [];
+        let previous;
+        let retry = false;
+        const readable = await probeKeyframes(job, [
+            '-select_streams', 'V:0', ...seekArgs, '-show_entries', 'packet=pts,pts_time,flags'
+        ], deadline, (line) => {
+            if (!line.includes('|flags=K')) return false;
+            const fields = Object.fromEntries(line.split('|').map((field) => field.split('=')));
+            if (fields.flags.includes('D')) return false;
+            const pts = Number(fields.pts);
+            const us = Math.round(Number(fields.pts_time) * 1e6);
+            if (!Number.isSafeInteger(pts) || !Number.isSafeInteger(us) || us < originUs) return false;
+            if (checkPreceding && !previous && us > first) {
+                retry = true;
+                return true;
+            }
+
+            const frame = { pts, us };
+            while (frames.length < targets.length && targets[frames.length] <= us) {
+                const target = targets[frames.length];
+                frames.push(previous && target - previous.us <= us - target ? previous : frame);
+            }
+            if (!previous || us > previous.us) previous = frame;
+            return frames.length === targets.length;
+        });
+        if (!readable) return null;
+        while (frames.length < targets.length) frames.push(previous);
+        return retry ? null : frames;
     }
-    if (job.state === 'cancelled') return { ok: false, cancelled: true };
 
-    // Use the earlier frame on a tie.
-    const frame = previous && (!next || targetUs - previous.us <= next.us - targetUs) ? previous : next;
+    if (first > originUs) {
+        const frames = await scan(['-read_intervals', `${first / 1e6}%`], true);
+        if (frames?.[0] || job.state === 'cancelled') return frames;
+    }
+    return scan([], false);
+}
+
+async function renderKeyframe(job, frame, { originUs, codec }, deadline) {
     if (!frame) return { ok: false, status: 422, error: 'No usable keyframe found', code: 'no_frame' };
     let remaining = deadline - Date.now();
     if (remaining <= 0) return { ok: false, status: 504, error: 'Keyframe extraction timed out', code: 'ffmpeg_timeout' };
@@ -1095,6 +1139,65 @@ async function runKeyframeDecode(job) {
     }
     if (outcome.ok) outcome.keyframeTime = (frame.us - originUs) / 1e6;
     return outcome;
+}
+
+async function runKeyframeDecode(job) {
+    const deadline = Date.now() + FFMPEG_TIMEOUT_MS;
+    const metadata = await readKeyframeMetadata(job, deadline);
+    if (job.state === 'cancelled') return { ok: false, cancelled: true };
+    if (!metadata) return { ok: false, status: 422, error: 'Could not read video timestamps' };
+
+    const { originUs } = metadata;
+    if (!job.meta.seekTimes) {
+        const target = originUs + Math.round(Number(job.meta.seekKey) * 1e6);
+        const selected = await selectKeyframes(job, [target], originUs, deadline);
+        if (job.state === 'cancelled') return { ok: false, cancelled: true };
+        return renderKeyframe(job, selected?.[0], metadata, deadline);
+    }
+
+    const targets = job.meta.seekTimes.map((seekTime, index) => ({
+        index, seekTime, us: originUs + Math.round(seekTime * 1e6)
+    })).sort((a, b) => a.us - b.us);
+    const results = new Array(targets.length);
+    const frames = [];
+    const rendered = new Map();
+    let bytes = 0;
+    for (let start = 0; start < targets.length;) {
+        let end = start + 1;
+        while (end < targets.length && targets[end].us - targets[start].us <= KEYFRAME_SCAN_SPAN_US) end++;
+        const group = targets.slice(start, end);
+        let selected;
+        try {
+            selected = await selectKeyframes(job, group.map((target) => target.us), originUs, deadline);
+        } catch (error) {
+            if (error.code !== 'ffmpeg_timeout') throw error;
+            for (const { index, seekTime } of targets.slice(start)) {
+                results[index] = { seekTime, status: 504, error: error.message };
+            }
+            break;
+        }
+        for (const [i, { index, seekTime }] of group.entries()) {
+            if (job.state === 'cancelled') return { ok: false, cancelled: true };
+            const frame = selected?.[i];
+            let outcome = frame && rendered.get(frame.pts);
+            if (!outcome) {
+                outcome = await renderKeyframe(job, frame, metadata, deadline);
+                if (outcome.ok && bytes + outcome.bytes > KEYFRAME_BATCH_MAX_BYTES) {
+                    outcome = { ok: false, status: 500, error: 'Batch image output exceeded the size limit' };
+                }
+                if (frame) rendered.set(frame.pts, outcome);
+                if (outcome.ok) {
+                    bytes += outcome.bytes;
+                    frames.push({ keyframeTime: outcome.keyframeTime, base64: outcome.base64 });
+                }
+            }
+            results[index] = outcome.ok
+                ? { seekTime, keyframeTime: outcome.keyframeTime }
+                : { seekTime, status: outcome.status, error: outcome.error };
+        }
+        start = end;
+    }
+    return { ok: true, bytes, batch: { success: true, results, frames } };
 }
 
 // ---------------------------------------------------------------------------
@@ -1149,15 +1252,20 @@ function makeSubscriber(signal, job) {
 
 app.post('/decode', (req, res) => handleDecode(req, res, false));
 app.post('/decode-keyframe', (req, res) => handleDecode(req, res, true));
+app.post('/decode-keyframes', (req, res) => handleDecode(req, res, true, true));
 
-async function handleDecode(req, res, keyframe) {
+function isValidKeyframeTime(time) {
+    return typeof time === 'number' && time >= 0 && Number.isSafeInteger(Math.round(time * 1e6));
+}
+
+async function handleDecode(req, res, keyframe, batch = false) {
     stats.requests++;
     const requestId = crypto.randomUUID
         ? crypto.randomUUID()
         : Math.random().toString(36).slice(2);
     const startedAt = Date.now();
 
-    let { videoPath, seekTime } = req.body || {};
+    let { videoPath, seekTime, seekTimes } = req.body || {};
 
     if (typeof videoPath !== 'string' || videoPath.length === 0) {
         return res.status(400).json({ error: 'Missing videoPath' });
@@ -1166,20 +1274,27 @@ async function handleDecode(req, res, keyframe) {
         return res.status(400).json({ error: 'Invalid videoPath' });
     }
 
-    if (seekTime === undefined || seekTime === null) {
-        if (keyframe) return res.status(400).json({ error: 'Missing seekTime' });
-        seekTime = DEFAULT_SEEK_SECONDS;
+    let seekKey;
+    if (batch) {
+        if (!Array.isArray(seekTimes) || !seekTimes.length || seekTimes.length > KEYFRAME_BATCH_MAX ||
+            !seekTimes.every(isValidKeyframeTime)) {
+            return res.status(400).json({ success: false, error: `seekTimes must contain 1 to ${KEYFRAME_BATCH_MAX} valid times` });
+        }
+        seekKey = `batch:${seekTimes.join(',')}`;
+    } else {
+        if (seekTime === undefined || seekTime === null) {
+            if (keyframe) return res.status(400).json({ error: 'Missing seekTime' });
+            seekTime = DEFAULT_SEEK_SECONDS;
+        }
+        if (keyframe && !isValidKeyframeTime(seekTime)) {
+            return res.status(400).json({ error: 'Invalid seekTime' });
+        }
+        seekTime = Number(seekTime);
+        if (!Number.isFinite(seekTime) || seekTime < 0) {
+            return res.status(400).json({ error: 'Invalid seekTime' });
+        }
+        seekKey = String(seekTime);
     }
-    if (keyframe && typeof seekTime !== 'number') {
-        return res.status(400).json({ error: 'Invalid seekTime' });
-    }
-    seekTime = Number(seekTime);
-    if (!Number.isFinite(seekTime) || seekTime < 0 ||
-        (keyframe && !Number.isSafeInteger(Math.round(seekTime * 1e6)))) {
-        return res.status(400).json({ error: 'Invalid seekTime' });
-    }
-
-    const seekKey = Object.is(seekTime, -0) ? '0' : String(seekTime);
 
     let pathInfo = null;
     let resolveError = null;
@@ -1254,7 +1369,7 @@ async function handleDecode(req, res, keyframe) {
     const key = buildCacheKey(pathInfo, seekKey, keyframe);
     const logPath = pathInfo.fsPath;
 
-    const cached = cacheGet(key);
+    const cached = batch ? null : cacheGet(key);
     if (cached) {
         const result = { success: true, base64: cached.dataUri };
         if (keyframe) result.keyframeTime = cached.keyframeTime;
@@ -1285,7 +1400,9 @@ async function handleDecode(req, res, keyframe) {
 
         job = new Job(key, {
             fsPath: pathInfo.fsPath,
+            mediaVersion: JSON.stringify([pathInfo.fsPath, pathInfo.size, pathInfo.mtimeMs]),
             seekKey,
+            seekTimes: batch ? seekTimes : undefined,
             keyframe,
             logPath
         });

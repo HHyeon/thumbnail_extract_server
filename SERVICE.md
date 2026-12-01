@@ -89,6 +89,33 @@ curl -fsS -H 'Content-Type: application/json' \
 
 키프레임 요청은 기존 영상 큐, 미디어 경로 경계와 SMB 마운트를 사용한다. `ffprobe`는 영상 패킷의 키프레임 타임스탬프를 읽고 `ffmpeg`는 선택한 키프레임을 JPEG로 출력한다. 사용할 키프레임이 없으면 `422`, 처리 시간이 초과되면 `504`를 반환한다. 검색이나 디코딩 단계에 사용할 인덱스가 부정확하면 파일 앞에서 다시 읽을 수 있다.
 
+같은 원본의 영상 시작 시각과 코덱은 실제 경로·수정 시각·크기를 기준으로 최대 15분간 메모리에 보관한다. 같은 원본의 동시 메타데이터 조회도 공유한다.
+
+`POST /decode-keyframes`는 한 영상의 시각 1~8개를 받아 일괄 처리한다.
+
+```json
+{"videoPath":"drvs/photos/example.mp4","seekTimes":[3.7,4.2,6.1]}
+```
+
+```json
+{
+  "success": true,
+  "results": [
+    {"seekTime":3.7,"keyframeTime":4},
+    {"seekTime":4.2,"keyframeTime":4},
+    {"seekTime":6.1,"keyframeTime":6}
+  ],
+  "frames": [
+    {"keyframeTime":4,"base64":"data:image/jpeg;base64,…"},
+    {"keyframeTime":6,"base64":"data:image/jpeg;base64,…"}
+  ]
+}
+```
+
+`results`는 입력 순서를 유지한다. 항목 하나의 추출이 실패하면 해당 항목에 `status`와 `error`가 반환된다. 호출자는 `keyframeTime`으로 `frames`의 JPEG와 연결한다. 같은 키프레임의 JPEG는 일괄 응답에 한 번 포함된다.
+
+서버는 가장 이른 시각과의 차이가 10초 이내인 요청을 같은 패킷 탐색에 묶는다. 멀리 떨어진 시각은 별도로 탐색해 사이 구간을 읽는 양을 제한한다. 일괄 요청 하나가 기존 영상 큐 슬롯 하나와 전체 FFmpeg 작업 시간 예산을 공유하며, 누적 JPEG 원본 바이트 한도는 16 MiB다.
+
 ## 설치
 
 `/Library/LaunchDaemons`와 `system` 도메인 조작에 `sudo` 권한이 필요하다.
